@@ -94,10 +94,15 @@ button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-vis
 
 /* 상단 헤더 (청운학사 에디토리얼 스타일) */
 .site-header{
+  position:sticky;
+  top:0;
+  z-index:120;
   background:var(--surface);
   border-bottom:1px solid var(--line);
-  padding:22px 24px 18px;
+  padding:18px 24px 16px;
 }
+body.print-preview-mode .site-header{position:static!important}
+body.conceal-active:not(.admin-mode) #btn-print-view{display:none!important}
 .header-inner{
   max-width:1180px;
   margin:0 auto;
@@ -263,6 +268,12 @@ main{padding:18px 0 44px}
   grid-template-columns:repeat(2,minmax(0,1fr));
   gap:14px;
   align-items:start;
+}
+.cards-col{
+  display:flex;
+  flex-direction:column;
+  gap:14px;
+  min-width:0;
 }
 .card{
   background:var(--surface);
@@ -739,7 +750,6 @@ footer{
     <div class="conceal-overlay-kicker">공식 회신 작성 안내</div>
     <h2 class="conceal-overlay-title">현재 건의사항 열람이 일시 제한되어 있습니다.</h2>
     <p class="conceal-overlay-message">현재 건의사항과 관련된 공식 회신 작성이 진행 중입니다.<br>작성 과정이 종료된 후 다시 열람하실 수 있습니다.</p>
-    <p class="conceal-overlay-note">관리자는 상단의 관리자 버튼을 통해 로그인할 수 있습니다.</p>
   </div>
 </div>
 
@@ -1073,7 +1083,7 @@ function renderCards() {
     return;
   }
 
-  cardsContainer.innerHTML = filtered.map(item => {
+  const renderCardHtml = item => {
     const dormCls = item.dorm.includes('미래관') ? 'tag-mirae' : 'tag-cheongun';
     const proc = ['미지정', '검토 중', '학교 전달', '조치 예정', '조치 완료', '반려'].includes(item.status) ? item.status : '접수';
     const rStatus = item.replyStatus === '회신 완료' ? '회신 완료' : (item.replyStatus === '회신 대기' ? '회신 대기' : null);
@@ -1134,7 +1144,16 @@ function renderCards() {
           ${adminHtml}
         </div>
       </article>`;
-  }).join('');
+  };
+  const twoCols = !isPrint && window.matchMedia('(min-width: 861px)').matches;
+  if (twoCols) {
+    const cols = [[], []];
+    filtered.forEach((item, idx) => cols[idx % 2].push(renderCardHtml(item)));
+    cardsContainer.innerHTML = `<div class="cards-col">${cols[0].join('')}</div><div class="cards-col">${cols[1].join('')}</div>`;
+  } else {
+    cardsContainer.innerHTML = filtered.map(renderCardHtml).join('');
+  }
+
 
   // 강제 리플로우 방지를 위해 읽기(scrollHeight)와 쓰기(classList)를 분리해 일괄 처리
   requestAnimationFrame(() => {
@@ -1204,7 +1223,17 @@ cardsContainer.addEventListener('change', e => {
   indexPetition(target);
   saveAdminStateLocal();
   savePetitions([id]).catch(() => {});
-  if (field === 'replyStatus') renderCards();
+  if (field === 'replyStatus') {
+    cardsContainer.querySelectorAll('textarea[data-draft-id]').forEach(ta => {
+      try {
+        const drafts = readDrafts();
+        if (ta.value.trim()) drafts[ta.dataset.draftId] = { text: ta.value, updatedAt: new Date().toISOString() };
+        else delete drafts[ta.dataset.draftId];
+        localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(drafts));
+      } catch (err) {}
+    });
+    renderCards();
+  }
 });
 
 // ── Supabase 저장 및 동기화 ─────────────────────────────
@@ -1447,6 +1476,9 @@ async function saveAdminReply(id) {
     showToast('회신 완료로 저장하려면 회신 내용을 입력해 주세요.', 'warning');
     return;
   }
+  const pubReply = newReplyStatus === '회신 완료' && target.replyStatus !== '회신 완료';
+  const compProc = newStatus === '조치 완료' && target.status !== '조치 완료';
+  if ((pubReply || compProc) && !confirm(`안건 #${id}의 변경사항을 저장하시겠습니까?\n${pubReply ? '· 회신 완료 상태가 공개될 수 있습니다.\n' : ''}${compProc ? '· 조치 완료 상태로 저장됩니다.' : ''}`)) return;
   const changes = [];
   if ((target.replyContent || '') !== textVal) changes.push('회신 내용 변경');
   if ((target.status || '미지정') !== newStatus) changes.push(`처리 상태: ${target.status || '미지정'} → ${newStatus}`);
@@ -1496,17 +1528,84 @@ btnClearPriority.addEventListener('click', () => clearPriorityGroup('우선 처�
 btnExcelUpload.addEventListener('click', () => { if (isAdmin) excelFileInput.click(); });
 function normDup(v) { return String(v || '').normalize('NFKC').toLowerCase().replace(/\u200B/g, '').replace(/\s+/g, ' ').trim(); }
 function normCmp(v) { return normDup(v).replace(/[\p{P}\p{S}]/gu, '').replace(/\s+/g, ''); }
-function isDup(item) {
+function levenshteinBanded(a, b, maxD = 2) {
+  if (a === b) return 0;
+  if (Math.abs(a.length - b.length) > maxD) return maxD + 1;
+  if (a.length > b.length) [a, b] = [b, a];
+  const n = a.length, m = b.length, INF = maxD + 1;
+  let prev = Array.from({ length: n + 1 }, (_, i) => (i <= maxD ? i : INF));
+  for (let j = 1; j <= m; j++) {
+    const cur = new Array(n + 1).fill(INF);
+    cur[0] = j <= maxD ? j : INF;
+    const lo = Math.max(1, j - maxD), hi = Math.min(n, j + maxD);
+    let rowMin = INF;
+    for (let i = lo; i <= hi; i++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      cur[i] = Math.min(cur[i - 1] + 1, prev[i] + 1, prev[i - 1] + cost);
+      if (cur[i] < rowMin) rowMin = cur[i];
+    }
+    if (rowMin > maxD) return INF;
+    prev = cur;
+  }
+  return prev[n];
+}
+function isDup(item, pool = petitions) {
   const d = normDup(item.dorm), dt = normDup(item.date).replace(/\s*\(수정\)\s*$/i, '').replace('T', ' '), cmp = normCmp(item.content);
-  return petitions.some(p => {
+  return pool.some(p => {
     if (normDup(p.dorm) !== d) return false;
     const pdt = normDup(p.date).replace(/\s*\(수정\)\s*$/i, '').replace('T', ' ');
     if (dt && pdt && dt === pdt) return true;
-    return normCmp(p.content) === cmp;
+    if (normDup(p.category) !== normDup(item.category)) return false;
+    const pcmp = normCmp(p.content);
+    if (pcmp === cmp) return true;
+    return pcmp && cmp && levenshteinBanded(pcmp, cmp, 2) <= 2;
   });
+}
+function findHeaderIndex(rows) {
+  const aliases = {
+    date: ['응답일시', '날짜', '일시', '등록일', '접수일', '작성일'],
+    dorm: ['대상 기숙사 선택', '기숙사', '생활관'],
+    category: ['건의사항 분류', '분류', '카테고리', '구분'],
+    content: ['건의 내용', '건의사항', '내용', '제안내용', '제안 사항', '요청내용'],
+    contact: ['회신용 연락처 (선택사항)', '회신용 연락처', '연락처', '전화번호']
+  };
+  const nh = v => normDup(v).replace(/\(\*\)\s*$/g, '').replace(/\s/g, '');
+  let best = { row: -1, map: {} };
+  rows.slice(0, 6).forEach((row, ri) => {
+    const map = {};
+    (row || []).forEach((cell, ci) => {
+      const h = nh(cell);
+      if (!h) return;
+      for (const [key, list] of Object.entries(aliases)) {
+        if (list.some(a => h === nh(a)) && map[key] == null) map[key] = ci;
+      }
+    });
+    const req = ['date', 'dorm', 'category', 'content'];
+    const score = req.filter(k => map[k] != null).length * 10 + Object.keys(map).length;
+    const bestScore = req.filter(k => best.map[k] != null).length * 10 + Object.keys(best.map).length;
+    if (score > bestScore) best = { row: ri, map };
+  });
+  return best;
+}
+function excelDateValue(value) {
+  if (value instanceof Date) return value.toISOString().slice(0, 19).replace('T', ' ');
+  if (typeof value === 'number' && window.XLSX?.SSF?.parse_date_code) {
+    const d = XLSX.SSF.parse_date_code(value);
+    if (d) return `${d.y}-${String(d.m).padStart(2, '0')}-${String(d.d).padStart(2, '0')} ${String(d.H || 0).padStart(2, '0')}:${String(d.M || 0).padStart(2, '0')}:${String(d.S || 0).padStart(2, '0')}`;
+  }
+  return String(value || '').trim();
+}
+function normImportCategory(rawCat, rawContent) {
+  const allowed = ['생활 규정 및 점호', '시설 및 설비', '청소 및 위생', '소음 및 보안', '기타'];
+  const raw = String(rawCat ?? '').trim(), content = String(rawContent ?? '').trim();
+  const matched = allowed.find(l => raw === l || raw.startsWith(l + ' ') || raw.startsWith(l + '('));
+  if (matched) return { category: matched, content };
+  if (!content || /^x$/i.test(content)) return { category: '기타', content: raw || content };
+  return { category: '기타', content };
 }
 
 excelFileInput.addEventListener('change', e => {
+  if (!isAdmin) { excelFileInput.value = ''; return; }
   const file = e.target.files[0];
   if (!file || !window.XLSX) { excelFileInput.value = ''; return; }
   const reader = new FileReader();
@@ -1514,18 +1613,23 @@ excelFileInput.addEventListener('change', e => {
     try {
       const wb = XLSX.read(new Uint8Array(evt.target.result), { type: 'array', cellDates: true });
       const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, defval: '' });
+      const hdr = findHeaderIndex(rows);
+      const start = hdr.row >= 0 ? hdr.row + 1 : 1;
+      const map = hdr.row >= 0 ? hdr.map : { date: 0, dorm: 3, category: 4, content: 5, contact: 6 };
       pendingExcelItems = [];
-      for (let i = 1; i < rows.length; i++) {
+      for (let i = start; i < rows.length; i++) {
         const r = rows[i] || [];
-        const rawDate = r[0] instanceof Date ? r[0].toISOString().slice(0, 19).replace('T', ' ') : String(r[0] || '').trim();
-        const dorm = String(r[3] || '').includes('청운관') ? '청운관, 여성 기숙사' : '미래관, 남성 기숙사';
-        const rawCat = String(r[4] || '').trim();
-        const allowed = ['생활 규정 및 점호', '시설 및 설비', '청소 및 위생', '소음 및 보안', '기타'];
-        const category = allowed.find(l => rawCat.startsWith(l)) || '기타';
-        const content = String(r[5] || '').trim() || rawCat;
-        if (!content) continue;
-        const item = { dorm, category, date: rawDate || new Date().toISOString().slice(0, 19).replace('T', ' '), content, replyStatus: String(r[6] || '').trim() ? '회신 대기' : null };
-        item.isDuplicate = isDup(item);
+        const dorm = (String(r[map.dorm] || '').includes('청운관') || String(r[map.dorm] || '').includes('여성')) ? '청운관, 여성 기숙사' : '미래관, 남성 기숙사';
+        const norm = normImportCategory(r[map.category], r[map.content]);
+        if (!norm.content) continue;
+        const item = {
+          dorm,
+          category: norm.category,
+          date: excelDateValue(r[map.date]) || new Date().toISOString().slice(0, 19).replace('T', ' '),
+          content: norm.content,
+          replyStatus: (map.contact != null && String(r[map.contact] || '').trim()) ? '회신 대기' : null
+        };
+        item.isDuplicate = isDup(item) || isDup(item, pendingExcelItems);
         pendingExcelItems.push(item);
       }
       if (!pendingExcelItems.length) { showToast('유효한 데이터가 없습니다.', 'warning'); return; }
@@ -1542,6 +1646,7 @@ excelFileInput.addEventListener('change', e => {
 const closeExcel = () => { $('excel-preview-overlay').style.display = 'none'; pendingExcelItems = []; };
 $('btn-excel-preview-close').addEventListener('click', closeExcel);
 $('btn-excel-cancel').addEventListener('click', closeExcel);
+$('excel-preview-overlay').addEventListener('click', e => { if (e.target === $('excel-preview-overlay')) closeExcel(); });
 $('btn-excel-confirm').addEventListener('click', async () => {
   const toAdd = pendingExcelItems.filter(x => !x.isDuplicate);
   if (!toAdd.length) { closeExcel(); return; }
@@ -1602,11 +1707,42 @@ concealMode = (function () { try { return localStorage.getItem('gjcentral_dorm_c
 updateAdminUI();
 applyConcealMode(concealMode, { silent: true });
 
+window.addEventListener('beforeunload', e => {
+  saveAdminStateLocal();
+  if (!isAdmin) return;
+  const drafts = readDrafts();
+  if (drafts && Object.keys(drafts).length > 0) { e.preventDefault(); e.returnValue = ''; }
+});
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') saveAdminStateLocal(); });
+setInterval(() => {
+  if (supabase || !isAdmin) return;
+  try {
+    const exp = Number(sessionStorage.getItem(ADMIN_SESSION_KEY));
+    if (!exp || exp <= Date.now()) logoutAdmin('관리자 세션이 만료되었습니다.');
+  } catch (e) {}
+}, 15000);
+
 async function bootstrapApp() {
   if (cloudBootstrapStarted) return;
   if (!initializeSupabaseClient()) { setTimeout(bootstrapApp, 150); return; }
   cloudBootstrapStarted = true;
   try {
+    if (!window.__dormAuthBound) {
+      window.__dormAuthBound = true;
+      supabase.auth.onAuthStateChange((_ev, session) => {
+        const valid = session?.user?.id === ADMIN_SUPABASE_USER_ID;
+        if (!adminLogoutInProgress && valid) {
+          isAdmin = true;
+          updateAdminUI();
+          renderCards();
+        } else if (!valid && isAdmin) {
+          isAdmin = false;
+          try { sessionStorage.removeItem(ADMIN_SESSION_KEY); } catch (e) {}
+          updateAdminUI();
+          renderCards();
+        }
+      });
+    }
     const { data: { session } } = await supabase.auth.getSession();
     if (!adminLogoutInProgress && session?.user?.id === ADMIN_SUPABASE_USER_ID) {
       isAdmin = true;
@@ -1616,6 +1752,7 @@ async function bootstrapApp() {
     renderCards();
   } catch (e) { cloudBootstrapStarted = false; }
 }
+try{window.matchMedia('(min-width: 861px)').addEventListener('change',renderCards);}catch(e){}
 setTimeout(bootstrapApp, 0);
 </script>
 </body>
